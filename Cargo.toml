@@ -71,3 +71,8 @@ auto-includes = true
 pr-run-mode = "plan"
 # Enable GitHub Attestations for provenance
 github-attestations = true
+
+# GitHub retired the macos-14 image that dist picks for Apple Silicon by
+# default; build those binaries on a current one.
+[workspace.metadata.dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
