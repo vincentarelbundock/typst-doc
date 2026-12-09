@@ -4,7 +4,7 @@ All notable changes to typst-doc are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.0.4
 
 ### Added
 
@@ -13,6 +13,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not, is documented under the package's name (`mypkg.fit` rather than
   `mypkg._impl.fit`), methods included; listed names with no documented
   definition are skipped with a warning.
+
+### Fixed
+
+- **R method usage.** `\method{generic}{class}(args)`, `\S3method` and
+  `\S4method` entries in `\usage` are shown as R shows them: a comment naming
+  the class or signature, then the call as a user writes it (`print(x, ...)`,
+  `x %*% y`, `x[i, j]`, `names(x) <- value`), instead of the generic and class
+  run together (`printfoo(x, ...)`).
+- **Inline code containing backticks.** Code such as `` `log(z)` <- ... `` is
+  written with a fence of at least three backticks, padded with a space, so
+  that Typst neither closes it early nor reads its first word as a language
+  tag. It was invalid Typst before.
 
 ## 0.0.3
 
