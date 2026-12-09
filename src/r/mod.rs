@@ -33,7 +33,7 @@ pub fn from_document(document: &RdDocument) -> Topic {
             RdTag::Keyword => topic.keywords.push(plain_text(children).trim().to_owned()),
             RdTag::Concept => topic.keywords.push(plain_text(children).trim().to_owned()),
             RdTag::Usage => {
-                let code = plain_text(children);
+                let code = usage_text(children);
                 let code = code.trim();
                 if !code.is_empty() {
                     topic.signature = Some(code.to_owned());
@@ -547,6 +547,159 @@ fn latex_of(children: &[RdNode]) -> String {
     }
 }
 
+/// Marks the generic of a method in usage text, until its call is rewritten.
+const METHOD_MARK: char = '\u{0}';
+
+/// `\usage` as R shows it: a method entry `\method{generic}{class}(args)` (or
+/// `\S3method`, `\S4method`) becomes a comment naming the class, then the call
+/// as a user writes it, `generic(args)`, or `x %*% y` and `x[i, j]` for
+/// operators.
+fn usage_text(nodes: &[RdNode]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        let method = node.as_tagged().and_then(|tagged| {
+            let s4 = match tagged.tag() {
+                RdTag::Method | RdTag::S3Method => false,
+                RdTag::S4Method => true,
+                _ => return None,
+            };
+            let parts = groups(tagged.children());
+            (parts.len() >= 2).then(|| {
+                (
+                    plain_text(&parts[0]).trim().to_owned(),
+                    plain_text(&parts[1]).trim().to_owned(),
+                    s4,
+                )
+            })
+        });
+        match method {
+            Some((generic, class, s4)) => {
+                if s4 {
+                    out.push_str(&format!("## S4 method for signature '{class}'\n"));
+                } else {
+                    out.push_str(&format!("## S3 method for class '{class}'\n"));
+                }
+                out.push(METHOD_MARK);
+                out.push_str(&generic);
+                out.push(METHOD_MARK);
+            }
+            None => push_plain(std::slice::from_ref(node), &mut out),
+        }
+    }
+    rewrite_method_calls(&out)
+}
+
+/// Replace each marked `generic` followed by `(args)` with the call.
+fn rewrite_method_calls(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(METHOD_MARK) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(METHOD_MARK) else {
+            out.push_str(after);
+            return out;
+        };
+        let generic = &after[..end];
+        let tail = &after[end + 1..];
+        match call_arguments(tail) {
+            Some((args, used)) => {
+                out.push_str(&method_call(generic, &args));
+                rest = &tail[used..];
+            }
+            None => {
+                out.push_str(generic);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The arguments of `(a, b = f(1, 2), ...)` at the start of `text`, split at
+/// top-level commas, and the length of the parenthesized text.
+fn call_arguments(text: &str) -> Option<(Vec<String>, usize)> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut args = Vec::new();
+    let mut current = String::new();
+    for (index, character) in text.char_indices() {
+        if let Some(q) = quote {
+            current.push(character);
+            if character == q {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' | '`' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            '(' | '[' | '{' => {
+                if depth > 0 {
+                    current.push(character);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let last = current.trim();
+                    if !last.is_empty() || !args.is_empty() {
+                        args.push(last.to_owned());
+                    }
+                    return Some((args, index + 1));
+                }
+                current.push(character);
+            }
+            ',' if depth == 1 => {
+                args.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    None
+}
+
+/// A method call as a user writes it.
+fn method_call(generic: &str, args: &[String]) -> String {
+    let binary = generic.starts_with('%') && generic.ends_with('%') && generic.len() > 1
+        || matches!(
+            generic,
+            "+" | "-" | "*" | "/" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "&" | "|"
+        );
+    match (generic, args) {
+        (_, [a, b]) if binary => format!("{a} {generic} {b}"),
+        ("-" | "!" | "+", [a]) => format!("{generic}{a}"),
+        ("[" | "[[", [x, rest @ ..]) => {
+            let close = if generic == "[" { "]" } else { "]]" };
+            format!("{x}{generic}{}{close}", rest.join(", "))
+        }
+        ("$", [x, name]) => format!("{x}${name}"),
+        ("[<-" | "[[<-", [x, rest @ .., value]) => {
+            let open = &generic[..generic.len() - 2];
+            let close = if open == "[" { "]" } else { "]]" };
+            format!("{x}{open}{}{close} <- {value}", rest.join(", "))
+        }
+        ("$<-", [x, name, value]) => format!("{x}${name} <- {value}"),
+        _ if generic.ends_with("<-") && !args.is_empty() => {
+            let (value, front) = args.split_last().unwrap();
+            format!(
+                "{}({}) <- {value}",
+                &generic[..generic.len() - 2],
+                front.join(", ")
+            )
+        }
+        _ => format!("{generic}({})", args.join(", ")),
+    }
+}
+
 /// Flatten nodes to their text content, dropping markup.
 fn plain_text(nodes: &[RdNode]) -> String {
     let mut out = String::new();
@@ -596,4 +749,31 @@ fn collapse(value: &str) -> String {
         out.push(' ');
     }
     out
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::method_call;
+
+    fn call(generic: &str, args: &[&str]) -> String {
+        method_call(
+            generic,
+            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn method_calls_as_written() {
+        assert_eq!(call("print", &["x", "..."]), "print(x, ...)");
+        assert_eq!(call("%*%", &["x", "y"]), "x %*% y");
+        assert_eq!(call("Ops", &["e1", "e2"]), "Ops(e1, e2)");
+        assert_eq!(
+            call("[", &["x", "i", "j", "...", "drop = FALSE"]),
+            "x[i, j, ..., drop = FALSE]"
+        );
+        assert_eq!(call("$", &["x", "name"]), "x$name");
+        assert_eq!(call("[<-", &["x", "i", "value"]), "x[i] <- value");
+        assert_eq!(call("names<-", &["x", "value"]), "names(x) <- value");
+        assert_eq!(call("-", &["e1"]), "-e1");
+    }
 }
