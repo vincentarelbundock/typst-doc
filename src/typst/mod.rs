@@ -457,11 +457,7 @@ impl<'a> Writer<'a> {
                 self.at_line_start = false;
             }
             Inline::Code(value) | Inline::Verb(value) => {
-                let fence = longest_backtick_run(value) + 1;
-                let ticks = "`".repeat(fence);
-                self.out.push_str(&ticks);
-                self.out.push_str(value);
-                self.out.push_str(&ticks);
+                self.out.push_str(&inline_raw(value));
                 self.at_line_start = false;
             }
             Inline::Emph(children) => self.wrap("_", children),
@@ -634,6 +630,23 @@ fn optional_string(value: Option<&str>) -> String {
     value.map_or_else(|| "none".to_owned(), typst_string)
 }
 
+/// Inline code as a Typst raw span. Code without backticks takes single
+/// backticks. Code with backticks needs a fence longer than any run inside,
+/// and in Typst two backticks are an empty span and three or more open a
+/// span whose first word is a language tag: the fence is at least three
+/// backticks, followed by a space (which Typst drops). A space before the
+/// closing fence is dropped too when the code ends with a backtick, and is
+/// needed then to keep that backtick out of the fence.
+fn inline_raw(value: &str) -> String {
+    let run = longest_backtick_run(value);
+    if run == 0 {
+        return format!("`{value}`");
+    }
+    let ticks = "`".repeat((run + 1).max(3));
+    let pad = if value.ends_with('`') { " " } else { "" };
+    format!("{ticks} {value}{pad}{ticks}")
+}
+
 /// A raw block literal, usable in code position: `` ```lang … ``` ``.
 ///
 /// The fence is longer than any backtick run inside, so code containing
@@ -736,5 +749,19 @@ fn leading_char(inline: &Inline) -> Option<char> {
         }
         Inline::Math(_) | Inline::Link { .. } | Inline::Targeted { .. } => Some('#'),
         Inline::LineBreak => Some(' '),
+    }
+}
+
+#[cfg(test)]
+mod inline_raw_tests {
+    use super::inline_raw;
+
+    #[test]
+    fn backticks_inside_inline_code() {
+        assert_eq!(inline_raw("x + 1"), "`x + 1`");
+        assert_eq!(inline_raw("a`b"), "``` a`b```");
+        assert_eq!(inline_raw("`log(z)` <- ..."), "``` `log(z)` <- ...```");
+        assert_eq!(inline_raw("`x`"), "``` `x` ```");
+        assert_eq!(inline_raw("a```b"), "```` a```b````");
     }
 }
