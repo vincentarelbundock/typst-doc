@@ -990,3 +990,114 @@ fn an_entry_imports_nothing_of_its_own() {
         }
     }
 }
+
+/// `__all__` is read only when it is a literal list or tuple of strings, and
+/// each listed name is traced to the `from ... import` that brought it in,
+/// `as` aliases and relative levels included.
+#[test]
+fn python_all_traces_each_name_to_its_import() {
+    let py = r#"
+from ._design import Design, design_matrix as matrix
+from ..up import helper
+from pkg.absolute import thing
+__all__ = ("Design", "matrix", "helper", "thing", "local")
+"#;
+    let exports = python::exports(py, "__init__.py")
+        .expect("Python parses")
+        .expect("__all__ is literal");
+    let origin = |level, module: &str, name: &str| {
+        Some(python::Origin {
+            level,
+            module: Some(module.to_owned()),
+            name: name.to_owned(),
+        })
+    };
+    let expected = vec![
+        ("Design", origin(1, "_design", "Design")),
+        ("matrix", origin(1, "_design", "design_matrix")),
+        ("helper", origin(2, "up", "helper")),
+        ("thing", origin(0, "pkg.absolute", "thing")),
+        ("local", None),
+    ];
+    assert_eq!(
+        exports,
+        expected
+            .into_iter()
+            .map(|(public, origin)| python::Export {
+                public: public.to_owned(),
+                origin,
+            })
+            .collect::<Vec<_>>()
+    );
+
+    // Annotated assignments count too.
+    let py = "__all__: list[str] = ['f']\n";
+    assert_eq!(
+        python::exports(py, "m.py")
+            .expect("Python parses")
+            .map(|e| e.len()),
+        Some(1)
+    );
+
+    // No `__all__`, or one computed at import time: nothing to go on.
+    assert_eq!(python::exports("x = 1\n", "m.py").expect("parses"), None);
+    let py = "from ._a import __all__ as _a\n__all__ = _a + ['f']\n";
+    assert_eq!(python::exports(py, "m.py").expect("parses"), None);
+}
+
+/// A package that keeps its implementation in private modules and re-exports
+/// it through `__all__` (the layout of `tests/corpus/reexport/pkg`) is
+/// documented under the names users import, and nothing else of the private
+/// module leaks out.
+#[test]
+fn python_all_reexports_are_documented_under_the_package_name() {
+    let run = |extra: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_typst-doc"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/corpus/reexport/pkg"
+            ))
+            .args(extra)
+            .output()
+            .expect("typst-doc runs");
+        assert!(output.status.success(), "{output:?}");
+        let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("#let doc-name = \""))
+            .map(|rest| rest.trim_end_matches('"').to_owned())
+            .collect();
+        (names, String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let (names, stderr) = run(&[]);
+    assert_eq!(
+        names,
+        [
+            "pkg",
+            "pkg.Model",
+            "pkg.Model.predict",
+            // `fit as estimate`: the public name wins.
+            "pkg.estimate",
+            "pkg.public",
+            // Defined in a public module, documented once, under the package.
+            "pkg.shared",
+            "pkg.public.standalone",
+            // Re-exported by `pkg.sub`, then by `pkg`.
+            "pkg.nested",
+        ]
+    );
+    // Listed but undocumented, or not a definition at all: skipped, not fatal.
+    assert!(
+        stderr.contains("`undocumented` is listed in __all__"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`VERSION` is listed in __all__"),
+        "{stderr}"
+    );
+
+    // The private module's other definitions are there on request.
+    let (names, _) = run(&["--include-internal"]);
+    assert!(names.contains(&"pkg._impl.other".to_owned()), "{names:?}");
+    assert!(names.contains(&"pkg.Model._cache".to_owned()), "{names:?}");
+}

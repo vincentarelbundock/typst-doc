@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- **Python re-exports through `__all__`.** A name listed in an
+  `__init__.py`'s literal `__all__` and imported from a submodule, private or
+  not, is documented under the package's name (`mypkg.fit` rather than
+  `mypkg._impl.fit`), methods included; listed names with no documented
+  definition are skipped with a warning.
+
 ## 0.0.3
 
 ### Changed

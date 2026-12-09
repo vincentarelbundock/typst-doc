@@ -133,6 +133,14 @@ decided by the highest `__init__.py` above the file, so a PEP 420 namespace
 subpackage belongs to the path without one of its own, while a loose module in
 a plain directory keeps its bare stem.
 
+A package that keeps its implementation in private modules and re-exports it
+from `__init__.py` is documented the way it is imported: each name a literal
+`__all__` lists and brings in with `from ._impl import fit` (or `from .mod
+import fit as estimate`) becomes `mypkg.fit`, a class with its methods, even
+though `_impl` is private. The private module's other definitions stay
+private, a name that resolves to no documented definition is skipped with a
+warning, and a package without `__all__` follows the underscore rule alone.
+
 = Typst
 
 Packages documented with `///` comments, in the convention established by the

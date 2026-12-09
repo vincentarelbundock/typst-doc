@@ -15,6 +15,7 @@ fn main() -> Result<()> {
     // topics apart, in their labels, their file names, and the entries
     // themselves.
     let mut topics: Vec<(PathBuf, Topic)> = Vec::new();
+    let mut read: Vec<PathBuf> = Vec::new();
     for input in &cli.inputs {
         if input.is_dir() {
             let mut files = Vec::new();
@@ -23,12 +24,18 @@ fn main() -> Result<()> {
             for file in files {
                 let parsed = parse_file(&file, Lenient::Yes)?;
                 topics.extend(parsed.into_iter().map(|topic| (file.clone(), topic)));
+                read.push(file);
             }
         } else {
             let parsed = parse_file(input, Lenient::No)?;
             topics.extend(parsed.into_iter().map(|topic| (input.clone(), topic)));
+            read.push(input.clone());
         }
     }
+
+    // A Python package that keeps its implementation in private modules names
+    // its API in `__init__.py`'s `__all__`.
+    apply_python_exports(&read, &mut topics)?;
 
     // A Typst package names its own API: the entry point says what each
     // binding is called and, by not mentioning it, what is private.
@@ -184,6 +191,95 @@ fn apply_package_api(api: &typ::package::Api, topics: &mut [(PathBuf, Topic)]) -
         }
     }
     unexported
+}
+
+/// Rename the definitions a Python package re-exports through `__all__` to the
+/// names users import them by.
+///
+/// `xtx/__init__.py` doing `from ._design import Design` and listing `Design`
+/// in `__all__` makes `xtx._design.Design` public as `xtx.Design`, methods
+/// included, though the module it lives in is private. Renaming rather than
+/// copying means a definition re-exported from a public module is documented
+/// once, under the package's name. The rest of a private module stays private,
+/// and a package without `__all__` is left to the plain underscore rule.
+///
+/// Deeper packages go first, so a name re-exported up through two levels of
+/// `__init__.py` arrives under the outermost name. A listed name that resolves
+/// to no documented definition is reported and skipped.
+fn apply_python_exports(read: &[PathBuf], topics: &mut [(PathBuf, Topic)]) -> Result<()> {
+    let mut inits: Vec<&PathBuf> = read
+        .iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "__init__.py"))
+        .collect();
+    inits.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+
+    for init in inits {
+        let source =
+            std::fs::read_to_string(init).with_context(|| format!("reading {}", init.display()))?;
+        let Some(exports) = python::exports(&source, &init.to_string_lossy())
+            .map_err(|error| anyhow::anyhow!("{error}"))
+            .with_context(|| format!("parsing {}", init.display()))?
+        else {
+            continue;
+        };
+        let package = python_module(init);
+        for export in exports {
+            let public = format!("{package}.{}", export.public);
+            let source_name = match &export.origin {
+                Some(origin) => origin_name(&package, origin),
+                None => public.clone(),
+            };
+            if !rename_python(topics, &source_name, &public) {
+                eprintln!(
+                    "warning: `{}` is listed in __all__ of {} but has no documented definition; skipping it",
+                    export.public,
+                    init.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The dotted name an import in `package`'s `__init__.py` refers to.
+fn origin_name(package: &str, origin: &python::Origin) -> String {
+    let mut parts: Vec<&str> = if origin.level == 0 {
+        Vec::new()
+    } else {
+        let segments: Vec<&str> = package.split('.').collect();
+        segments[..segments.len().saturating_sub(origin.level - 1)].to_vec()
+    };
+    if let Some(module) = &origin.module {
+        parts.extend(module.split('.'));
+    }
+    parts.push(&origin.name);
+    parts.join(".")
+}
+
+/// Rename the Python topic `from` and everything nested under it (a class's
+/// methods) to `to`, and report whether anything by that name was found.
+///
+/// The old name is dropped rather than kept as an alias: it is the private
+/// path the package exists to hide, and a docstring has no `@name` syntax
+/// that would need it to resolve.
+fn rename_python(topics: &mut [(PathBuf, Topic)], from: &str, to: &str) -> bool {
+    let nested = format!("{from}.");
+    let mut found = false;
+    for (_, topic) in topics.iter_mut() {
+        if topic.lang.as_deref() != Some("python") {
+            continue;
+        }
+        let renamed = if topic.name == from {
+            to.to_owned()
+        } else if let Some(rest) = topic.name.strip_prefix(&nested) {
+            format!("{to}.{rest}")
+        } else {
+            continue;
+        };
+        found = true;
+        topic.name = renamed;
+    }
+    found
 }
 
 /// The default template, written beside the manual when `--template-starter`
@@ -768,6 +864,23 @@ mod tests {
             python_module(&root.join("mypkg/sub/deep.py")),
             "mypkg.sub.deep"
         );
+    }
+
+    #[test]
+    fn an_import_in_init_resolves_against_its_package() {
+        let origin = |level, module: Option<&str>, name: &str| python::Origin {
+            level,
+            module: module.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        let at = |o| origin_name("xtx.sub", &o);
+        assert_eq!(
+            at(origin(1, Some("_design"), "Design")),
+            "xtx.sub._design.Design"
+        );
+        assert_eq!(at(origin(2, Some("core"), "fit")), "xtx.core.fit");
+        assert_eq!(at(origin(1, None, "helper")), "xtx.sub.helper");
+        assert_eq!(at(origin(0, Some("other.mod"), "f")), "other.mod.f");
     }
 
     #[test]

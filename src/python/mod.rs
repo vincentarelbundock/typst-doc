@@ -46,6 +46,110 @@ pub fn parse_module(source: &str, path: &str, module: &str) -> Result<Vec<Topic>
     Ok(topics)
 }
 
+/// One name a package's `__all__` exports, and where its definition lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Export {
+    /// The name `__all__` lists: what users import from the package.
+    pub public: String,
+    /// The `from ... import` that brought the name in, if one did. `None`
+    /// means the module defines (or at least does not import) it itself.
+    pub origin: Option<Origin>,
+}
+
+/// The source of an imported name: `from ..mod import name as public`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// Leading dots: 0 for an absolute import, 1 for `.mod`, 2 for `..mod`.
+    pub level: usize,
+    /// The module after the dots, `None` for a bare `from . import name`.
+    pub module: Option<String>,
+    /// The name as the source module defines it.
+    pub name: String,
+}
+
+/// The names a module's `__all__` exports, each traced to the import that
+/// brought it in.
+///
+/// `None` when the module has no `__all__`, or one that is not a literal list
+/// or tuple of strings: a computed `__all__` says nothing a reader can trust
+/// without running the code. Only module-level statements are read, so an
+/// import under `if TYPE_CHECKING:` does not count.
+pub fn exports(source: &str, path: &str) -> Result<Option<Vec<Export>>, ParseError> {
+    let suite = ast::Suite::parse(source, path)?;
+
+    let mut all: Option<Vec<String>> = None;
+    let mut imports: std::collections::HashMap<String, Origin> = std::collections::HashMap::new();
+    for stmt in &suite {
+        match stmt {
+            Stmt::Assign(assign) => {
+                if assign.targets.iter().any(is_all) {
+                    all = string_list(&assign.value);
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                if is_all(&assign.target)
+                    && let Some(value) = &assign.value
+                {
+                    all = string_list(value);
+                }
+            }
+            Stmt::ImportFrom(import) => {
+                let level = import.level.map(|level| level.to_usize()).unwrap_or(0);
+                let module = import.module.as_ref().map(|module| module.to_string());
+                for alias in &import.names {
+                    let name = alias.name.to_string();
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|asname| asname.to_string())
+                        .unwrap_or_else(|| name.clone());
+                    imports.insert(
+                        bound,
+                        Origin {
+                            level,
+                            module: module.clone(),
+                            name,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(all.map(|names| {
+        names
+            .into_iter()
+            .map(|public| Export {
+                origin: imports.get(&public).cloned(),
+                public,
+            })
+            .collect()
+    }))
+}
+
+fn is_all(target: &ast::Expr) -> bool {
+    matches!(target, ast::Expr::Name(name) if name.id.as_str() == "__all__")
+}
+
+/// The strings of a literal list or tuple, or `None` if it is anything else.
+fn string_list(value: &ast::Expr) -> Option<Vec<String>> {
+    let elts = match value {
+        ast::Expr::List(list) => &list.elts,
+        ast::Expr::Tuple(tuple) => &tuple.elts,
+        _ => return None,
+    };
+    elts.iter()
+        .map(|elt| match elt {
+            ast::Expr::Constant(constant) => match &constant.value {
+                ast::Constant::Str(text) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 fn collect(body: &[Stmt], prefix: &str, source: &str, out: &mut Vec<Topic>) {
     for stmt in body {
         match stmt {
