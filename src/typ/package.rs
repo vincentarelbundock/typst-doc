@@ -97,19 +97,12 @@ impl Walker {
                 // itself, so everything in it is reachable behind its name,
                 // including what it imported in turn.
                 Items::Module(binding) => {
-                    let prefix = format!("{prefix}{binding}.");
-                    for name in bindings(&target) {
-                        self.exports.insert(
-                            (canonical(&target), name.clone()),
-                            format!("{prefix}{name}"),
-                        );
-                    }
-                    self.walk(&target, &prefix);
+                    self.walk_module(&target, &format!("{prefix}{binding}."));
                 }
                 // `#import "m.typ": *` re-exports every name unchanged.
                 Items::Wildcard => {
                     for name in bindings(&target) {
-                        self.exports.insert(
+                        self.record(
                             (canonical(&target), name.clone()),
                             format!("{prefix}{name}"),
                         );
@@ -121,7 +114,14 @@ impl Walker {
                 Items::Named(named) => {
                     for (original, bound) in named {
                         if let Some(definition) = self.define(&target, &original) {
-                            self.exports.insert(definition, format!("{prefix}{bound}"));
+                            self.record(definition, format!("{prefix}{bound}"));
+                        } else if let Some(module) = module_target(&target, &original) {
+                            // A name can stand for a module rather than a
+                            // binding: `#import "api.typ": grids`, where
+                            // `api.typ` wrote `#import "grid/api.typ" as
+                            // grids`, re-exports the module itself, so
+                            // everything in it is reachable as `grids.name`.
+                            self.walk_module(&module, &format!("{prefix}{bound}."));
                         }
                     }
                 }
@@ -129,6 +129,28 @@ impl Walker {
         }
 
         self.visiting.remove(&here);
+    }
+
+    /// Record everything a module binds, under the name it is bound as.
+    fn walk_module(&mut self, module: &Path, prefix: &str) {
+        for name in bindings(module) {
+            self.record((canonical(module), name.clone()), format!("{prefix}{name}"));
+        }
+        self.walk(module, prefix);
+    }
+
+    /// Keep the shortest path a binding is reachable by.
+    ///
+    /// One definition can be reached more than once: a package that imports a
+    /// module for its own use exposes it a second time, deeper, and the name a
+    /// reader wants is the shallow one the API was designed around.
+    fn record(&mut self, definition: Definition, name: String) {
+        match self.exports.get(&definition) {
+            Some(existing) if shorter(existing, &name) => {}
+            _ => {
+                self.exports.insert(definition, name);
+            }
+        }
     }
 
     /// Where `name` is defined, following `file`'s own imports if it is not
@@ -243,6 +265,50 @@ fn imports(file: &Path) -> Vec<Import> {
         out.push(Import { target, items });
     });
     out
+}
+
+/// The file `name` names, when `file` re-exports a module under that name.
+///
+/// A module reached this way is followed through plain re-exports, the same
+/// way a binding is: what matters is the module the name finally stands for.
+fn module_target(file: &Path, name: &str) -> Option<PathBuf> {
+    let mut seen = HashSet::new();
+    module_target_deep(file, name, &mut seen)
+}
+
+fn module_target_deep(file: &Path, name: &str, seen: &mut HashSet<PathBuf>) -> Option<PathBuf> {
+    if !seen.insert(canonical(file)) {
+        return None;
+    }
+    for import in imports(file) {
+        let Some(target) = import.target else {
+            continue;
+        };
+        match &import.items {
+            Items::Module(binding) if binding == name => return Some(target),
+            Items::Module(_) => {}
+            Items::Wildcard => {
+                if let Some(found) = module_target_deep(&target, name, seen) {
+                    return Some(found);
+                }
+            }
+            Items::Named(named) => {
+                if let Some((original, _)) = named.iter().find(|(_, bound)| bound == name)
+                    && let Some(found) = module_target_deep(&target, original, seen)
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether `existing` is the better name to keep: fewer segments, and among
+/// equals the shorter spelling, so the comparison is total and stable.
+fn shorter(existing: &str, candidate: &str) -> bool {
+    let key = |name: &str| (name.matches('.').count(), name.len());
+    key(existing) <= key(candidate)
 }
 
 /// The names a file binds at its top level.
@@ -482,5 +548,93 @@ mod tests {
             exports.get(&(canonical(&root.join("src/b.typ")), "one".to_owned())),
             Some(&"one".to_owned())
         );
+    }
+
+    #[test]
+    fn a_module_re_exported_by_name_brings_its_contents() {
+        let root = package(
+            "module-by-name",
+            &[
+                ("typst.toml", MANIFEST),
+                (
+                    "src/lib.typ",
+                    "#import \"api.typ\": grids, tables as tab\n#import \"star.typ\": *\n",
+                ),
+                (
+                    "src/api.typ",
+                    "#import \"grid/api.typ\" as grids\n#import \"via.typ\": tables\n",
+                ),
+                ("src/via.typ", "#import \"table/api.typ\" as tables\n"),
+                ("src/star.typ", "#import \"more.typ\": *\n"),
+                ("src/more.typ", "#import \"list/api.typ\" as lists\n"),
+                (
+                    "src/grid/api.typ",
+                    "#let cell(body) = { }\n#let row(..cells) = { }\n",
+                ),
+                ("src/table/api.typ", "#let header(..cols) = { }\n"),
+                ("src/list/api.typ", "#let item(body) = { }\n"),
+            ],
+        );
+        let exports = exports(&entrypoint(&root).expect("a manifest"));
+        let public = |file: &str, name: &str| {
+            exports
+                .get(&(canonical(&root.join(file)), name.to_owned()))
+                .cloned()
+        };
+
+        // `grids` names a module, not a binding: everything in it is public
+        // behind that name.
+        assert_eq!(
+            public("src/grid/api.typ", "cell"),
+            Some("grids.cell".into())
+        );
+        assert_eq!(public("src/grid/api.typ", "row"), Some("grids.row".into()));
+        // Followed through a plain re-export, and renamed by `as`.
+        assert_eq!(
+            public("src/table/api.typ", "header"),
+            Some("tab.header".into())
+        );
+        // A module alias reached through wildcards keeps its own name.
+        assert_eq!(
+            public("src/list/api.typ", "item"),
+            Some("lists.item".into())
+        );
+    }
+
+    #[test]
+    fn the_shortest_path_to_a_binding_is_its_name() {
+        // `fit` is reachable as `models.impl.fit` (walked first) and as `fit`.
+        let deep_first = package(
+            "shortest-deep-first",
+            &[
+                ("typst.toml", MANIFEST),
+                (
+                    "src/lib.typ",
+                    "#import \"models.typ\" as models\n#import \"impl.typ\": fit\n",
+                ),
+                ("src/models.typ", "#import \"impl.typ\" as impl\n"),
+                ("src/impl.typ", "#let fit(data) = { }\n"),
+            ],
+        );
+        // The same, with the short path walked first.
+        let short_first = package(
+            "shortest-short-first",
+            &[
+                ("typst.toml", MANIFEST),
+                (
+                    "src/lib.typ",
+                    "#import \"impl.typ\": fit\n#import \"models.typ\" as models\n",
+                ),
+                ("src/models.typ", "#import \"impl.typ\" as impl\n"),
+                ("src/impl.typ", "#let fit(data) = { }\n"),
+            ],
+        );
+        for root in [deep_first, short_first] {
+            let exports = exports(&entrypoint(&root).expect("a manifest"));
+            assert_eq!(
+                exports.get(&(canonical(&root.join("src/impl.typ")), "fit".to_owned())),
+                Some(&"fit".to_owned())
+            );
+        }
     }
 }

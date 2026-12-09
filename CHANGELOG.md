@@ -4,6 +4,20 @@ All notable changes to typst-doc are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.0.5
+
+### Fixed
+
+- **Typst modules re-exported by name.** When an entry point imports a name
+  that stands for a module rather than a binding (`#import "api.typ": grids`,
+  where `api.typ` wrote `#import "grid/api.typ" as grids`), everything in that
+  module is documented as `grids.name`. Before, the name was dropped and the
+  module's contents left out. Plain re-exports, wildcards and `as` renames
+  are followed on the way to the module.
+- **One name per Typst binding.** A binding reachable by several paths (a
+  module the package also imports for its own use, deeper down) is documented
+  under the shortest one, whatever order the imports come in.
+
 ## 0.0.4
 
 ### Added
